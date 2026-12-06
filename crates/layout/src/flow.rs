@@ -665,7 +665,8 @@ impl<'a> Flow<'a> {
         // Not in the full-height fallback pass, which must keep the original layout.
         let column = pb.uncapped_bottom() - pb.top;
         let balancing = pb.balance.is_some_and(|(page, h)| page + 1 == pb.pages.len() && h + 0.01 < column);
-        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || !balancing || pb.web {
+        // A paragraph closing a section never shares its column with the next section's first block (#9206).
+        if l0 == 0 || fit.l1 < n || fit.forced.is_some() || !rp.keep_next || self.p.section.is_some() || !balancing || pb.web {
             return fit.l1;
         }
         let (Some(first), Some(last)) = (self.pl.lines.get(l0), self.pl.lines.last()) else { return fit.l1 };
@@ -1289,6 +1290,13 @@ fn gap_after(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::ResolvedPara,
 /// when the paragraph after it cannot start on the page (#966). `new_page`: the next section starts
 /// on a new page, so the chain ends at the paragraph closing this one.
 fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_page: bool, counters: &mut Counters) -> f32 {
+    // Where the paragraph at `block` ends a section, the lists that start over after a section
+    // break do before the next one counts, as when it is placed (#7382).
+    if let Some(Block::Para(prev)) = ctx.doc.body.get(block).map(|b| &**b)
+        && prev.section.is_some()
+    {
+        counters.section_break(&ctx.doc.numbering);
+    }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
         Some(Block::Para(p)) => {
             // Keep list indents and label metrics without consuming the document counters.
@@ -1325,16 +1333,21 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
             // Its border room, unless it joins the paragraph before (or after) in one box.
             let own = Edges::own(&pl, 0, pl.lines.len());
             let top = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block), None) { 0.0 } else { own.top };
+            // Contextual spacing and automatic spacing between list items drop this paragraph's space before (#9208).
+            let prev_para = ctx.doc.body.get(block).and_then(|b| match &**b {
+                Block::Para(prev) => Some(prev),
+                _ => None,
+            });
+            let dropped_before = prev_para.is_some_and(|prev| {
+                let prp = ctx.doc.styles.resolve_para(&prev.props);
+                (pl.rp.style == prp.style && pl.rp.contextual_spacing) || (pl.rp.before_auto && ctx.has_label(prev) && ctx.has_label(p))
+            });
+            let space_before = if dropped_before { 0.0 } else { pl.rp.space_before };
             // The paragraph closing the section, when the next section starts a new page, keeps
             // with nothing on this page (Word ignores its Keep with next).
             if pl.rp.keep_next && depth < 8 && !(new_page && p.section.is_some()) {
                 let bottom = if joined(ctx.doc, &ctx.doc.body, block + 1, Some(block + 2), None) { 0.0 } else { own.bottom };
-                pl.rp.space_before
-                    + top
-                    + pl.height
-                    + bottom
-                    + pl.rp.space_after
-                    + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
+                space_before + top + pl.height + bottom + pl.rp.space_after + next_first_line(ctx, block + 1, width, depth + 1, new_page, counters)
             } else {
                 // The room this one needs to start on the page with the kept paragraph before
                 // it (#966).
@@ -1342,7 +1355,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     (Some(first), Some(last)) => last.top + last.height - first.top,
                     _ => 0.0,
                 };
-                pl.rp.space_before
+                space_before
                     + top
                     + if pl.rp.keep_lines {
                         pl.height
@@ -1354,7 +1367,14 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, depth: usize, new_pa
                     }
             }
         }
-        Some(Block::Table(t)) if t.props.float.is_none() => table_start_need(ctx, t, block + 1, width),
+        Some(Block::Table(t)) if t.props.float.is_none() => {
+            // Measured with the look-ahead's counters (a list that started over at a section
+            // break), the live ones put back after.
+            let live = std::mem::replace(&mut ctx.counters, counters.clone());
+            let need = table_start_need(ctx, t, block + 1, width);
+            ctx.counters = live;
+            need
+        }
         Some(Block::Table(_)) => 24.0,
         None => 0.0,
     }
@@ -1367,6 +1387,72 @@ mod tests {
     use wordcraft_doc::para::{Anchor, Float, LINE_BREAK, Wrap, WrapText};
     use wordcraft_doc::props::LineSpacing;
     use wordcraft_geom::Rect;
+
+    #[test]
+    fn kept_paragraphs_reserve_no_room_for_suppressed_spacing() {
+        crate::test_fonts();
+        let room = |doc: &Document| {
+            let mut reserved = None;
+            crate::pass::with_flow_page(doc, |ctx, pb| {
+                reserved = Some(next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ctx.counters.clone()));
+            });
+            reserved.expect("the flow page was measured")
+        };
+        for automatic_list in [false, true] {
+            let mut base = Document::from_text("Kept paragraph\nFollowing paragraph");
+            if automatic_list {
+                let num = Arc::make_mut(&mut base.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+                for block in 0..2 {
+                    base.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                }
+            }
+            let q = base.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            q.props.space_before = Some(0.0);
+            let mut spaced = base.clone();
+            let q = spaced.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            q.props.space_before = Some(48.0);
+            if automatic_list {
+                q.props.space_before_auto = Some(true);
+            } else {
+                q.props.contextual_spacing = Some(true);
+            }
+            assert_eq!(room(&spaced), room(&base), "suppressed spacing takes no room (list: {automatic_list})");
+        }
+    }
+
+    /// #7382: the look-ahead from a paragraph that ends a section starts the lists flagged to
+    /// restart after a section break over before it counts the next paragraph, as placing does,
+    /// and a table after it is measured with those counters, the live ones left as they were.
+    #[test]
+    fn the_look_ahead_starts_flagged_lists_over_after_a_section_end() {
+        crate::test_fonts();
+        let mut doc = Document::from_text("One\nTwo");
+        let numbering = Arc::make_mut(&mut doc.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let abs = numbering.num(num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == abs).unwrap().restart_after_section_break = true;
+        for block in 0..2 {
+            doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        }
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+        let mut t = wordcraft_doc::Table::new(1, 1, 200.0);
+        t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("cell", Default::default()))];
+        doc.body.push(wordcraft_doc::Block::Table(t).into());
+        crate::pass::with_flow_page(&doc, |ctx, pb| {
+            // "One" counted: the live counters stand at 1.
+            ctx.next_label(doc.body[0].as_para().unwrap());
+            let live = ctx.counters.values(&ctx.doc.numbering, num);
+            let mut ahead = ctx.counters.clone();
+            next_first_line(ctx, 0, pb.col_w(), 0, false, &mut ahead);
+            // "Two" counted again from 1 in the look-ahead.
+            assert_eq!(ahead.values(&ctx.doc.numbering, num).unwrap()[0], 1);
+            assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are untouched");
+            // From "Two", the table is measured with the look-ahead's counters and gives them back.
+            let mut ahead = ctx.counters.clone();
+            next_first_line(ctx, 1, pb.col_w(), 0, false, &mut ahead);
+            assert_eq!(ctx.counters.values(&ctx.doc.numbering, num), live, "the live counters are put back");
+        });
+    }
 
     #[test]
     fn strict_balancing_remeasures_kept_lines_in_the_next_column() {

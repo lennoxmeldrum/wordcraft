@@ -301,19 +301,25 @@ fn home_from(home: Option<std::ffi::OsString>, userprofile: Option<std::ffi::OsS
     set(first).or_else(|| set(second))
 }
 
-/// The path a folder setting names: `~/…` under the home folder, or the path as given. With no
-/// home folder to expand under, `~/` is refused rather than left as a relative path.
+/// Expand a file or folder path under the home folder with the saved settings' platform-specific prefix.
 fn expand_home(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<std::path::PathBuf, CmdError> {
-    match (f.strip_prefix("~/"), home) {
-        (Some(rest), Some(h)) => Ok(h.join(rest)),
-        (Some(_), None) => Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
-        (None, _) => Ok(std::path::PathBuf::from(f)),
+    let prefix = if cfg!(windows) && f.starts_with("~\\") { "~\\" } else { "~/" };
+    let Some(rest) = f.strip_prefix(prefix) else { return Ok(std::path::PathBuf::from(f)) };
+    let Some(home) = home else {
+        return Err(CmdError::Params(format!("`{key}`: cannot expand `{prefix}` because HOME or USERPROFILE is not set")));
+    };
+    // A Windows drive, device or root in the suffix would replace the home path on join.
+    if prefix == "~\\"
+        && matches!(std::path::Path::new(rest).components().next(), Some(std::path::Component::Prefix(_) | std::path::Component::RootDir))
+    {
+        return Err(CmdError::Params(format!("`{key}`: {f:?} must be relative to the home folder")));
     }
+    Ok(home.join(rest))
 }
 
 /// A folder setting (`dictionariesFolder`, `userTemplatesFolder`): `auto` (or nothing) forgets
-/// it; otherwise an existing folder, given as an absolute path or one starting with `~/`. With
-/// `local_only`, a network folder is refused before anything looks at it (#2852): even checking
+/// it; otherwise an existing folder, given as an absolute path or one starting with `~/` (`~\` also works on Windows).
+/// With `local_only`, a network folder is refused before anything looks at it (#2852): even checking
 /// that it exists would make Windows authenticate to that host.
 fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>, CmdError> {
     let f = f.trim();
@@ -339,8 +345,12 @@ fn folder_setting(key: &str, f: &str, local_only: bool) -> Result<Option<String>
 }
 
 /// A file setting (`customDictionary`): `auto` (or nothing) forgets it; otherwise an existing
-/// file, given as an absolute path or one starting with `~/`.
+/// file, given as an absolute path or one starting with `~/` (`~\` also works on Windows).
 fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
+    file_setting_in(key, f, home_dir().as_deref())
+}
+
+fn file_setting_in(key: &str, f: &str, home: Option<&std::path::Path>) -> Result<Option<String>, CmdError> {
     let f = f.trim();
     if f.is_empty() || f.eq_ignore_ascii_case("auto") {
         return Ok(None);
@@ -348,15 +358,7 @@ fn file_setting(key: &str, f: &str) -> Result<Option<String>, CmdError> {
     if f.chars().count() > MAX_FOLDER_CHARS || f.chars().any(char::is_control) {
         return Err(CmdError::Params(format!("`{key}` isn't a file path")));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
-    let path = if let Some(rest) = f.strip_prefix("~/") {
-        match home {
-            Some(h) => h.join(rest),
-            None => return Err(CmdError::Params(format!("`{key}`: cannot expand `~/` because HOME or USERPROFILE is not set"))),
-        }
-    } else {
-        std::path::PathBuf::from(f)
-    };
+    let path = expand_home(key, f, home)?;
     if !path.is_absolute() {
         return Err(CmdError::Params(format!("`{key}`: {f:?} isn't a full path")));
     }
@@ -378,9 +380,10 @@ pub fn use_dictionaries_folder(folder: Option<&str>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_home, home_from};
+    use super::{expand_home, file_setting_in, home_from};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))
@@ -415,5 +418,49 @@ mod tests {
     fn a_tilde_path_without_a_home_folder_is_refused() {
         let err = expand_home("dictionariesFolder", "~/dic", None).unwrap_err();
         assert!(format!("{err:?}").contains("cannot expand"), "{err:?}");
+    }
+
+    #[test]
+    fn custom_dictionary_expands_tilde_with_the_same_platform_prefix() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        struct TempHome(PathBuf);
+        impl TempHome {
+            fn remove(self) -> std::io::Result<()> {
+                let res = std::fs::remove_dir_all(&self.0);
+                std::mem::forget(self);
+                res
+            }
+        }
+        impl Drop for TempHome {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!("wc-options-home-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break TempHome(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("temp dir {}: {e}", candidate.display()),
+            }
+        };
+        let dic = dir.0.join("custom.dic");
+        std::fs::write(&dic, "wordcraftdictionary\n").unwrap();
+        let expected = dic.to_string_lossy().into_owned();
+
+        assert_eq!(file_setting_in("customDictionary", "~/custom.dic", Some(&dir.0)).unwrap().as_deref(), Some(expected.as_str()));
+        let missing_home = file_setting_in("customDictionary", "~/custom.dic", None).unwrap_err();
+        assert!(format!("{missing_home:?}").contains("cannot expand"), "{missing_home:?}");
+        if cfg!(windows) {
+            assert_eq!(file_setting_in("customDictionary", r"~\custom.dic", Some(&dir.0)).unwrap().as_deref(), Some(expected.as_str()));
+            let drive = file_setting_in("customDictionary", r"~\C:\custom.dic", Some(&dir.0)).unwrap_err();
+            assert!(format!("{drive:?}").contains("relative to the home folder"), "{drive:?}");
+        } else {
+            let backslash = file_setting_in("customDictionary", r"~\custom.dic", Some(&dir.0)).unwrap_err();
+            assert!(format!("{backslash:?}").contains("isn't a full path"), "{backslash:?}");
+        }
+        dir.remove().unwrap();
     }
 }
